@@ -18,8 +18,13 @@
 package org.apache.coyote.http11;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
@@ -713,6 +718,161 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
                 return false;
             }
             return true;
+        }
+    }
+
+
+    /*
+     * CVE-2024-21733. If an I/O error occurs while the request body is being
+     * read from the socket, the input buffer must be returned to a consistent
+     * state. Previously the buffer was left with its limit at capacity so a
+     * subsequent read returned stale data from the buffer - including data from
+     * earlier requests processed on the same connection - to the application.
+     *
+     * Sequence:
+     * - request 1 on a keep-alive connection sends a "secret" body
+     * - request 2 on the same connection sends a partial body
+     * - the client aborts the connection
+     * - the application keeps reading request 2's body
+     * - no data may be returned after the client aborted the connection
+     */
+    @Test
+    public void testReadAfterClientAbortDoesNotExposeStaleData() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        CanceledPostServlet servlet = new CanceledPostServlet();
+        Tomcat.addServlet(ctx, "canceledPost", servlet);
+        ctx.addServletMappingDecoded("/*", "canceledPost");
+
+        tomcat.start();
+
+        StringBuilder secret = new StringBuilder();
+        while (secret.length() < 256) {
+            secret.append("SECRET-DATA-");
+        }
+        secret.setLength(256);
+
+        CanceledPostClient client = new CanceledPostClient();
+        client.setPort(getPort());
+        client.setUseContentLength(true);
+        client.connect(10000, 10000);
+
+        // Request 1: complete request that leaves the secret in the buffer
+        client.setRequest(new String[] {
+                "POST /secret HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost" + SimpleHttpClient.CRLF +
+                "Content-Length: " + secret.length() + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF +
+                secret.toString() });
+        client.processRequest(true);
+        Assert.assertTrue(client.getResponseLine(), client.isResponse200());
+
+        // Request 2: same connection, incomplete body
+        client.resetResponse();
+        client.setRequest(new String[] {
+                "POST /cancel HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost" + SimpleHttpClient.CRLF +
+                "Content-Length: 100" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF +
+                "This is 16 bytes" });
+        client.sendRequest();
+
+        Assert.assertTrue("Server did not read partial body",
+                servlet.partialReadLatch.await(30, TimeUnit.SECONDS));
+
+        // Abort the connection (RST) so the server side socket read fails
+        client.getSocket().setSoLinger(true, 0);
+        client.getSocket().close();
+        servlet.clientCloseLatch.countDown();
+
+        Assert.assertTrue("Servlet did not complete",
+                servlet.completeLatch.await(30, TimeUnit.SECONDS));
+
+        Assert.assertTrue("Expected an I/O error reading the canceled request body",
+                servlet.ioErrorSeen);
+        Assert.assertEquals("Stale data returned after the client aborted the connection",
+                "", servlet.dataAfterAbort.toString());
+    }
+
+
+    private static final class CanceledPostClient extends SimpleHttpClient {
+
+        @Override
+        public boolean isResponseBodyOK() {
+            return true;
+        }
+    }
+
+
+    private static final class CanceledPostServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final transient CountDownLatch partialReadLatch = new CountDownLatch(1);
+        private final transient CountDownLatch clientCloseLatch = new CountDownLatch(1);
+        private final transient CountDownLatch completeLatch = new CountDownLatch(1);
+        private final StringBuilder dataAfterAbort = new StringBuilder();
+        private volatile boolean ioErrorSeen = false;
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+
+            InputStream is = req.getInputStream();
+            byte[] buffer = new byte[1024];
+
+            if ("/secret".equals(req.getRequestURI())) {
+                // Consume the whole body
+                while (is.read(buffer) != -1) {
+                    // Discard
+                }
+                resp.setContentType("text/plain");
+                resp.setContentLength(2);
+                OutputStream os = resp.getOutputStream();
+                os.write("OK".getBytes(StandardCharsets.ISO_8859_1));
+                os.flush();
+                return;
+            }
+
+            try {
+                try {
+                    int bytesRead = 0;
+                    while (bytesRead < 16) {
+                        int read = is.read(buffer);
+                        if (read == -1) {
+                            break;
+                        }
+                        bytesRead += read;
+                    }
+                } finally {
+                    partialReadLatch.countDown();
+                }
+
+                try {
+                    clientCloseLatch.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    // Ignore
+                }
+
+                // The client sent no further data so every read from here
+                // must either fail or signal end of stream.
+                for (int i = 0; i < 3; i++) {
+                    try {
+                        int read = is.read(buffer);
+                        if (read == -1) {
+                            break;
+                        }
+                        dataAfterAbort.append(new String(buffer, 0, read, StandardCharsets.ISO_8859_1));
+                    } catch (IOException ioe) {
+                        ioErrorSeen = true;
+                    }
+                }
+            } finally {
+                completeLatch.countDown();
+            }
         }
     }
 }
