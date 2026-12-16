@@ -47,4 +47,29 @@ class GraalCompat extends JreCompat {
     }
 
 
+    /*
+     * Seal: whether the canonical file name cache exists, and how it is
+     * disabled, depends on the Java version the native image was built with,
+     * not on Graal. Upstream selects JreCompat by Java version only (it has no
+     * GraalCompat from 9.0.42), so a native image built on Java 21 or later
+     * reports the cache as removed. Delegate to the class for the Java version
+     * so that a writable DirResourceSet is treated as upstream treats it.
+     */
+    @Override
+    public boolean isCanonCachesDisabled() {
+        return CanonCachesCompatHolder.INSTANCE.isCanonCachesDisabled();
+    }
+
+
+    @Override
+    public boolean disableCanonCaches() {
+        return CanonCachesCompatHolder.INSTANCE.disableCanonCaches();
+    }
+
+
+    private static class CanonCachesCompatHolder {
+        private static final JreCompat INSTANCE = Jre12Compat.isSupported() ? new Jre12Compat() : new JreCompat();
+    }
+
+
 }
