@@ -30,7 +30,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Session;
 import org.apache.catalina.Valve;
+import org.apache.catalina.session.StandardSession;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterMapRealm;
 import org.apache.catalina.startup.TesterServlet;
@@ -96,6 +98,26 @@ public class TestFormAuthenticator extends TomcatBaseTest {
     private static final long TIMEOUT_DELAY_MSECS = ((SHORT_SESSION_TIMEOUT_SECS + 10) * 1000);
 
     private FormAuthClient client;
+
+    @Test
+    public void testSavedRequestURLNotProtocolRelative() {
+        doTestSavedRequestURL("/test/path", null, "/test/path");
+        doTestSavedRequestURL("/test/path", "a=b", "/test/path?a=b");
+        doTestSavedRequestURL("//evil.com/path", null, "/evil.com/path");
+        doTestSavedRequestURL("///evil.com/path", "a=b", "/evil.com/path?a=b");
+        doTestSavedRequestURL("/\\evil.com/path", null, "/evil.com/path");
+        doTestSavedRequestURL("\\/evil.com/path", null, "/evil.com/path");
+        doTestSavedRequestURL("\\\\evil.com/path", null, "/evil.com/path");
+    }
+
+    private void doTestSavedRequestURL(String requestURI, String queryString, String expected) {
+        SavedRequest saved = new SavedRequest();
+        saved.setRequestURI(requestURI);
+        saved.setQueryString(queryString);
+        Session session = new StandardSession(null);
+        session.setNote(Constants.FORM_REQUEST_NOTE, saved);
+        Assert.assertEquals(expected, new FormAuthenticator().savedRequestURL(session));
+    }
 
     // first, a set of tests where the server uses a cookie to carry
     // the current session ID during and after authentication, and
