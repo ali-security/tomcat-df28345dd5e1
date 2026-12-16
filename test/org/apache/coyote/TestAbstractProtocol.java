@@ -20,8 +20,11 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.CompletionHandler;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import javax.servlet.ServletInputStream;
 import javax.servlet.ServletOutputStream;
@@ -111,6 +114,128 @@ public class TestAbstractProtocol {
     @Test
     public void testLeftoverInputNotMixedUpOnTokenUpgrade() throws Exception {
         doTestLeftoverInputNotMixedUp(true);
+    }
+
+
+    /*
+     * CVE-2021-43980: the connection handler must own the processor for as long
+     * as process() is using it. Endpoint threads (poller, timeout, close) call
+     * release(SocketWrapperBase), and if that recycled a processor that was
+     * still in use, the processor went into the shared pool while in use and
+     * could be handed to a second connection.
+     */
+
+    @Test
+    public void testConcurrentReleaseDoesNotRecycleProcessorInUse() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        final AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        final List<TesterCountingProcessor> created = new ArrayList<>();
+        protocol.setProcessorFactory(new Supplier<Processor>() {
+            @Override
+            public Processor get() {
+                TesterCountingProcessor p = new TesterCountingProcessor(SocketState.LONG);
+                created.add(p);
+                return p;
+            }
+        });
+
+        final TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterCountingProcessor processor = new TesterCountingProcessor(SocketState.OPEN);
+        // While the request is being processed, the endpoint releases the
+        // connection (e.g. it was closed or timed out on another thread).
+        processor.setDuringProcess(new Runnable() {
+            @Override
+            public void run() {
+                handler.release(wrapper);
+            }
+        });
+        protocol.setHttp11Processor(processor);
+
+        Assert.assertEquals(SocketState.OPEN, handler.process(wrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals("The processor must be recycled exactly once, by the" +
+                " thread that owns it", 1, processor.getRecycleCount());
+
+        // The processor must be in the pool of recycled processors at most once,
+        // so two new connections must not be served by the same processor.
+        TesterSocketWrapper wrapper1 = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper wrapper2 = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        processor.setNextState(SocketState.LONG);
+        processor.setDuringProcess(null);
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper1, SocketEvent.OPEN_READ));
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper2, SocketEvent.OPEN_READ));
+        Assert.assertSame(wrapper1, processor.getLastWrapper());
+        Assert.assertEquals("The second connection must get a new processor", 1, created.size());
+        Assert.assertSame(wrapper2, created.get(0).getLastWrapper());
+    }
+
+
+    @Test
+    public void testOpenSocketsIncludesSocketBeingProcessed() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        final AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        final TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        final boolean[] seen = new boolean[1];
+        TesterCountingProcessor processor = new TesterCountingProcessor(SocketState.LONG);
+        processor.setDuringProcess(new Runnable() {
+            @Override
+            public void run() {
+                seen[0] = handler.getOpenSockets().contains(wrapper.getSocket());
+            }
+        });
+        protocol.setHttp11Processor(processor);
+
+        Assert.assertTrue(handler.getOpenSockets().isEmpty());
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
+        Assert.assertTrue("A socket must be an open socket while it is being processed", seen[0]);
+        Assert.assertTrue(handler.getOpenSockets().contains(wrapper.getSocket()));
+
+        processor.setNextState(SocketState.CLOSED);
+        processor.setDuringProcess(null);
+        Assert.assertEquals(SocketState.CLOSED, handler.process(wrapper, SocketEvent.OPEN_READ));
+        Assert.assertTrue(handler.getOpenSockets().isEmpty());
+    }
+
+
+    @Test
+    public void testProcessorStaysAssociatedAcrossLongState() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterCountingProcessor processor = new TesterCountingProcessor(SocketState.LONG);
+        protocol.setHttp11Processor(processor);
+
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
+        // A no-op timeout (the processor is not async) must not drop the processor
+        Assert.assertEquals(SocketState.OPEN, handler.process(wrapper, SocketEvent.TIMEOUT));
+        Assert.assertEquals(1, processor.getProcessCount());
+        // The next event is handled by the same processor (createProcessor()
+        // would throw if a new one were needed)
+        processor.setNextState(SocketState.OPEN);
+        Assert.assertEquals(SocketState.OPEN, handler.process(wrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals(2, processor.getProcessCount());
+        Assert.assertEquals(1, processor.getRecycleCount());
+    }
+
+
+    @Test
+    public void testReleaseRecyclesProcessorThatIsNotInUse() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterCountingProcessor processor = new TesterCountingProcessor(SocketState.LONG);
+        protocol.setHttp11Processor(processor);
+
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
+        handler.release(wrapper);
+        Assert.assertEquals(1, processor.getRecycleCount());
+        Assert.assertTrue(handler.getOpenSockets().isEmpty());
+        // Releasing again finds nothing to release
+        handler.release(wrapper);
+        Assert.assertEquals(1, processor.getRecycleCount());
     }
 
 
@@ -292,6 +417,105 @@ public class TestAbstractProtocol {
 
 
     /**
+     * Stands in for {@code Http11Processor} in the CVE-2021-43980 tests. It
+     * counts how often it is used and recycled, and can run an action (standing
+     * in for another thread) while it is processing.
+     */
+    private static class TesterCountingProcessor implements Processor {
+
+        private SocketState nextState;
+        private Runnable duringProcess;
+        private int processCount = 0;
+        private int recycleCount = 0;
+        private SocketWrapperBase<?> lastWrapper = null;
+
+        TesterCountingProcessor(SocketState nextState) {
+            this.nextState = nextState;
+        }
+
+        void setNextState(SocketState nextState) {
+            this.nextState = nextState;
+        }
+
+        void setDuringProcess(Runnable duringProcess) {
+            this.duringProcess = duringProcess;
+        }
+
+        int getProcessCount() {
+            return processCount;
+        }
+
+        int getRecycleCount() {
+            return recycleCount;
+        }
+
+        SocketWrapperBase<?> getLastWrapper() {
+            return lastWrapper;
+        }
+
+        @Override
+        public SocketState process(SocketWrapperBase<?> socketWrapper, SocketEvent status) {
+            processCount++;
+            lastWrapper = socketWrapper;
+            if (duringProcess != null) {
+                duringProcess.run();
+            }
+            return nextState;
+        }
+
+        @Override
+        public UpgradeToken getUpgradeToken() {
+            return null;
+        }
+
+        @Override
+        public ByteBuffer getLeftoverInput() {
+            return null;
+        }
+
+        @Override
+        public void recycle() {
+            recycleCount++;
+        }
+
+        @Override
+        public boolean isUpgrade() {
+            return false;
+        }
+
+        @Override
+        public boolean isAsync() {
+            return false;
+        }
+
+        @Override
+        public void timeoutAsync(long now) {
+            // NO-OP
+        }
+
+        @Override
+        public Request getRequest() {
+            return null;
+        }
+
+        @Override
+        public void setSslSupport(SSLSupport sslSupport) {
+            // NO-OP
+        }
+
+        @Override
+        public void pause() {
+            // NO-OP
+        }
+
+        @Override
+        public boolean checkAsyncTimeoutGeneration() {
+            return false;
+        }
+    }
+
+
+    /**
      * Stands in for the processor created for the new protocol once the upgrade
      * has taken place. Implements {@link WebConnection} because the upgrade
      * token code path casts the new processor to it.
@@ -397,6 +621,7 @@ public class TestAbstractProtocol {
         private final boolean useUpgradeToken;
         private final NioEndpoint testerEndpoint;
         private Processor http11Processor;
+        private Supplier<Processor> processorFactory;
         private AbstractProtocol.ConnectionHandler<NioChannel> handler;
         private SocketWrapperBase<NioChannel> otherWrapper;
         private boolean concurrentConnectionServed = false;
@@ -423,6 +648,14 @@ public class TestAbstractProtocol {
          */
         void setHttp11Processor(Processor http11Processor) {
             this.http11Processor = http11Processor;
+        }
+
+        /**
+         * Sets the factory used for processors once the one given to
+         * {@link #setHttp11Processor(Processor)} has been used.
+         */
+        void setProcessorFactory(Supplier<Processor> processorFactory) {
+            this.processorFactory = processorFactory;
         }
 
         void setConcurrentConnection(AbstractProtocol.ConnectionHandler<NioChannel> handler,
@@ -461,6 +694,9 @@ public class TestAbstractProtocol {
 
         @Override
         protected Processor createProcessor() {
+            if (http11Processor == null && processorFactory != null) {
+                return processorFactory.get();
+            }
             if (http11Processor == null) {
                 throw new IllegalStateException("A new processor should not be required");
             }

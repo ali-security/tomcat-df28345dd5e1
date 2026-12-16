@@ -19,6 +19,7 @@ package org.apache.coyote;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -730,6 +731,9 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
         private final RequestGroupInfo global = new RequestGroupInfo();
         private final AtomicLong registerCount = new AtomicLong(0);
         private final Map<S,Processor> connections = new ConcurrentHashMap<>();
+        // Sockets whose processor has been taken out of connections by a
+        // thread that is currently running process() for them
+        private final Set<S> processingSockets = ConcurrentHashMap.newKeySet();
         private final RecycledProcessors recycledProcessors = new RecycledProcessors(this);
 
         public ConnectionHandler(AbstractProtocol<S> proto) {
@@ -768,7 +772,11 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
 
             S socket = wrapper.getSocket();
 
-            Processor processor = connections.get(socket);
+            // We take complete ownership of the Processor inside of this method to ensure
+            // no other thread can release it while we're using it. Whatever processor is
+            // held by this variable will be associated with the connection before this
+            // method returns.
+            Processor processor = connections.remove(socket);
             if (getLog().isDebugEnabled()) {
                 getLog().debug(sm.getString("abstractConnectionHandler.connectionsGet",
                         processor, socket));
@@ -781,6 +789,11 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
             if (SocketEvent.TIMEOUT == status && (processor == null ||
                     !processor.isAsync() || !processor.checkAsyncTimeoutGeneration())) {
                 // This is effectively a NO-OP
+                if (processor != null) {
+                    // The processor was taken above. Hand it back so it stays
+                    // associated with the connection.
+                    connections.put(socket, processor);
+                }
                 return SocketState.OPEN;
             }
 
@@ -849,8 +862,10 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
                 processor.setSslSupport(
                         wrapper.getSslSupport(getProtocol().getClientCertProvider()));
 
-                // Associate the processor with the connection
-                connections.put(socket, processor);
+                // The processor is owned by this method (see above) and is not
+                // in connections while it is in use. Keep the socket visible
+                // to getOpenSockets() while it is being processed.
+                processingSockets.add(socket);
 
                 SocketState state = SocketState.CLOSED;
                 do {
@@ -936,6 +951,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
                     // processor. Continue to poll for the next request.
                     connections.remove(socket);
                     release(processor);
+                    processor = null;
                     wrapper.registerReadInterest();
                 } else if (state == SocketState.SENDFILE) {
                     // Sendfile in progress. If it fails, the socket will be
@@ -982,7 +998,13 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
                     } else {
                         release(processor);
                     }
+                    processor = null;
                 }
+
+                if (processor != null) {
+                    connections.put(socket, processor);
+                }
+                processingSockets.remove(socket);
                 return state;
             } catch(java.net.SocketException e) {
                 // SocketExceptions are normal
@@ -1020,6 +1042,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
             // Make sure socket/processor is removed from the list of current
             // connections
             connections.remove(socket);
+            processingSockets.remove(socket);
             release(processor);
             return SocketState.CLOSED;
         }
@@ -1039,13 +1062,17 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
 
         @Override
         public Set<S> getOpenSockets() {
-            return connections.keySet();
+            Set<S> openSockets = new HashSet<>(connections.keySet());
+            openSockets.addAll(processingSockets);
+            return openSockets;
         }
 
 
         /**
          * Expected to be used by the handler once the processor is no longer
-         * required.
+         * required. Care must be taken to ensure that this method is only
+         * called once per processor, after the request processing has
+         * completed.
          *
          * @param processor Processor being released (that was associated with
          *                  the socket)
